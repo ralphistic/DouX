@@ -9,6 +9,7 @@ static os_log_t douxmanager_log;
 
 + (void)load {
     douxmanager_log = os_log_create("com.kunihir0.doux", "DouXManager");
+    [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"hide_ads": @YES}];
 }
 
 + (BOOL)hideAds {

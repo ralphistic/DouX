@@ -16,15 +16,43 @@
 }
 %end
 
-%hook AWEAwemeModel // no ads, show porgress bar
-- (id)initWithDictionary:(id)arg1 error:(id *)arg2 {
-    id orig = %orig;
-    return [DouXManager hideAds] && self.isAds ? nil : orig;
+// Filter complete response lists rather than rejecting potentially incomplete
+// model objects in initializers.
+@interface AWEAwemeModel (DouXAdCompatibility)
+- (BOOL)isAdsOrPseudoAds;
+@end
+
+static id DouXFilterFeed(id list) {
+    if (![DouXManager hideAds] || ![list isKindOfClass:[NSArray class]]) return list;
+    NSMutableArray *filtered = nil;
+    NSArray *items = (NSArray *)list;
+    for (NSUInteger i = 0; i < items.count; i++) {
+        id item = items[i];
+        BOOL ad = [item isKindOfClass:NSClassFromString(@"AWEAwemeModel")] &&
+            ([(AWEAwemeModel *)item isAds] ||
+             ([item respondsToSelector:@selector(isAdsOrPseudoAds)] && [(AWEAwemeModel *)item isAdsOrPseudoAds]));
+        if (ad) {
+            if (!filtered) filtered = [[items subarrayWithRange:NSMakeRange(0, i)] mutableCopy];
+        } else if (filtered) {
+            [filtered addObject:item];
+        }
+    }
+    return filtered ? [filtered copy] : list;
 }
-- (id)init {
-    id orig = %orig;
-    return [DouXManager hideAds] && self.isAds ? nil : orig;
+
+%hook TTKFeedBaseResponseModel
+- (id)awemeList {
+    return DouXFilterFeed(%orig);
 }
+%end
+
+%hook AWESmartFeedResponseModel
+- (id)mappedAwemeList {
+    return DouXFilterFeed(%orig);
+}
+%end
+
+%hook AWEAwemeModel // progress bar
 
 - (BOOL)progressBarDraggable {
     return [DouXManager progressBar] || %orig;

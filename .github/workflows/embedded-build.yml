@@ -6,6 +6,8 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/embedded-build.yml'
+      - 'hooks/**'
+      - 'DouXManager.m'
 
 permissions:
   contents: read
