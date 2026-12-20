@@ -16,39 +16,135 @@
 }
 %end
 
-// Filter complete response lists rather than rejecting potentially incomplete
-// model objects in initializers.
+// Filter fully formed paid-ad models at response and data-source boundaries.
+#import <stdatomic.h>
 @interface AWEAwemeModel (DouXAdCompatibility)
 - (BOOL)isAdsOrPseudoAds;
+- (id)originAdInfo;
+- (id)adInfo;
 @end
 
-static id DouXFilterFeed(id list) {
+@interface NSObject (DouXAdIdentifiers)
+- (NSNumber *)adID;
+- (NSNumber *)creativeID;
+@end
+
+typedef enum {
+    DouXBaseResponse, DouXSmartResponse, DouXAwemeResponse, DouXFreshResponse,
+    DouXBaseData, DouXPersonalData, DouXLateInsert, DouXSourceCount
+} DouXAdSource;
+static _Atomic(unsigned long) DouXAdCalls[DouXSourceCount];
+static _Atomic(unsigned long) DouXAdRemovals[DouXSourceCount];
+static _Atomic(unsigned long) DouXDisplayed;
+static _Atomic(unsigned long) DouXDisplayedAds;
+
+static BOOL DouXHasPaidAdID(id info) {
+    if (![info isKindOfClass:NSClassFromString(@"AWEOriginalAdModel")]) return NO;
+    if (![info respondsToSelector:@selector(adID)] || ![info respondsToSelector:@selector(creativeID)]) return NO;
+    NSNumber *adID = [info adID];
+    NSNumber *creativeID = [info creativeID];
+    return [adID isKindOfClass:[NSNumber class]] && [creativeID isKindOfClass:[NSNumber class]] &&
+        [adID unsignedLongLongValue] > 0 && [creativeID unsignedLongLongValue] > 0;
+}
+
+static BOOL DouXIsPaidAd(id item) {
+    if (![item isKindOfClass:NSClassFromString(@"AWEAwemeModel")]) return NO;
+    AWEAwemeModel *model = item;
+    if ([model isAds] || ([model respondsToSelector:@selector(isAdsOrPseudoAds)] && [model isAdsOrPseudoAds])) return YES;
+    if ([model respondsToSelector:@selector(originAdInfo)] && DouXHasPaidAdID([model originAdInfo])) return YES;
+    if ([model respondsToSelector:@selector(adInfo)] && DouXHasPaidAdID([model adInfo])) return YES;
+    return NO;
+}
+
+static id DouXFilterFeed(id list, DouXAdSource source) {
     if (![DouXManager hideAds] || ![list isKindOfClass:[NSArray class]]) return list;
+    atomic_fetch_add_explicit(&DouXAdCalls[source], 1UL, memory_order_relaxed);
     NSMutableArray *filtered = nil;
     NSArray *items = (NSArray *)list;
+    unsigned long removed = 0;
     for (NSUInteger i = 0; i < items.count; i++) {
         id item = items[i];
-        BOOL ad = [item isKindOfClass:NSClassFromString(@"AWEAwemeModel")] &&
-            ([(AWEAwemeModel *)item isAds] ||
-             ([item respondsToSelector:@selector(isAdsOrPseudoAds)] && [(AWEAwemeModel *)item isAdsOrPseudoAds]));
-        if (ad) {
+        if (DouXIsPaidAd(item)) {
             if (!filtered) filtered = [[items subarrayWithRange:NSMakeRange(0, i)] mutableCopy];
+            removed++;
         } else if (filtered) {
             [filtered addObject:item];
         }
     }
-    return filtered ? [filtered copy] : list;
+    if (removed) atomic_fetch_add_explicit(&DouXAdRemovals[source], removed, memory_order_relaxed);
+    if (!filtered) return list;
+    return [items isKindOfClass:[NSMutableArray class]] ? filtered : [filtered copy];
+}
+
+// In-memory counts only; no account, caption, URL or video identifiers.
+NSString *DouXAdDiagnostics(void) {
+    NSMutableArray *lines = [NSMutableArray arrayWithObject:@"Ad checks (this session; lists / removals):"];
+    NSArray *names = @[@"Base response", @"Smart response", @"Aweme response", @"Fresh response",
+                      @"Base feed controller", @"Personal feed controller", @"Late insertions"];
+    for (NSUInteger i = 0; i < DouXSourceCount; i++) {
+        [lines addObject:[NSString stringWithFormat:@"%@: %lu / %lu", names[i],
+            atomic_load_explicit(&DouXAdCalls[i], memory_order_relaxed),
+            atomic_load_explicit(&DouXAdRemovals[i], memory_order_relaxed)]];
+    }
+    [lines addObject:[NSString stringWithFormat:@"Displayed video checks / detected ads: %lu / %lu",
+        atomic_load_explicit(&DouXDisplayed, memory_order_relaxed),
+        atomic_load_explicit(&DouXDisplayedAds, memory_order_relaxed)]];
+    return [lines componentsJoinedByString:@"\n"];
 }
 
 %hook TTKFeedBaseResponseModel
-- (id)awemeList {
-    return DouXFilterFeed(%orig);
-}
+- (id)awemeList { return DouXFilterFeed(%orig, DouXBaseResponse); }
 %end
 
 %hook AWESmartFeedResponseModel
-- (id)mappedAwemeList {
-    return DouXFilterFeed(%orig);
+- (id)mappedAwemeList { return DouXFilterFeed(%orig, DouXSmartResponse); }
+%end
+
+%hook AWEAwemeResponseModel
+- (id)awemeList { return DouXFilterFeed(%orig, DouXAwemeResponse); }
+%end
+
+%hook AWEFreshAwemeResponseModel
+- (id)awemeList { return DouXFilterFeed(%orig, DouXFreshResponse); }
+%end
+
+%hook TTKFeedBaseDataController
+- (id)_loadmoreDataSourceWithArray:(id)array requestId:(id)requestId {
+    return %orig(DouXFilterFeed(array, DouXBaseData), requestId);
+}
+- (id)_refreshDataSourceWithArray:(id)array cleanRefresh:(BOOL)clean requestId:(id)requestId {
+    return %orig(DouXFilterFeed(array, DouXBaseData), clean, requestId);
+}
+%end
+
+%hook TTKFeedPersonalTabBaseDataController
+- (id)_loadmoreDataSourceWithArray:(id)array requestId:(id)requestId {
+    return %orig(DouXFilterFeed(array, DouXPersonalData), requestId);
+}
+- (id)_refreshDataSourceWithArray:(id)array cleanRefresh:(BOOL)clean requestId:(id)requestId {
+    return %orig(DouXFilterFeed(array, DouXPersonalData), clean, requestId);
+}
+%end
+
+// Some paid placements arrive after the regular response as single inserts.
+// Preserve original behavior for all other items and do not alter paired index lists.
+static BOOL DouXShouldBlockInsertion(id item) {
+    if (![DouXManager hideAds]) return NO;
+    atomic_fetch_add_explicit(&DouXAdCalls[DouXLateInsert], 1UL, memory_order_relaxed);
+    if (!DouXIsPaidAd(item)) return NO;
+    atomic_fetch_add_explicit(&DouXAdRemovals[DouXLateInsert], 1UL, memory_order_relaxed);
+    return YES;
+}
+
+%hook TTKFeedDataService
+- (void)externalInsertAweme:(id)item atIndex:(NSUInteger)index param:(id)param {
+    if (!DouXShouldBlockInsertion(item)) %orig;
+}
+- (void)noreload_externalInsertAweme:(id)item atIndex:(NSUInteger)index shouldKeepCurrentPositionIfInsertAbove:(BOOL)keep param:(id)param {
+    if (!DouXShouldBlockInsertion(item)) %orig;
+}
+- (void)insertAweme:(id)item atIndex:(NSInteger)index shouldCheckAndRemoveFirstDuplicate:(BOOL)check withCheckStartPosition:(NSInteger)position param:(id)param {
+    if (!DouXShouldBlockInsertion(item)) %orig;
 }
 %end
 
@@ -304,6 +400,18 @@ static id DouXFilterFeed(id list) {
 
 
 %hook AWEFeedViewTemplateCell
+- (void)containerDidFullyDisplayWithReason:(NSInteger)reason {
+    %orig;
+    id controller = self.viewController;
+    if ([controller respondsToSelector:@selector(model)]) {
+        id model = [(AWEAwemeBaseViewController *)controller model];
+        if ([model isKindOfClass:NSClassFromString(@"AWEAwemeModel")]) {
+            atomic_fetch_add_explicit(&DouXDisplayed, 1UL, memory_order_relaxed);
+            if (DouXIsPaidAd(model)) atomic_fetch_add_explicit(&DouXDisplayedAds, 1UL, memory_order_relaxed);
+        }
+    }
+}
+
 %property (nonatomic, strong) JGProgressHUD *hud;
 %property(nonatomic, assign) BOOL elementsHidden;
 %property (nonatomic, retain) NSString *fileextension;

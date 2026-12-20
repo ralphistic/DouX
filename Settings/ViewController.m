@@ -3,6 +3,7 @@
 #import "LiveActions.h"
 #import "PlaybackSpeed.h"
 #import "VaultViewController.h"
+extern NSString *DouXAdDiagnostics(void);
 
 @interface ViewController ()
 @property (nonatomic, strong) UITableView *staticTable;
@@ -67,6 +68,10 @@
             break;
     }
     return @"";
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    return section == 0 ? DouXAdDiagnostics() : nil;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
