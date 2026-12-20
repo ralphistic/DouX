@@ -44,6 +44,7 @@
 + (BOOL)flexEnabled;
 + (BOOL)showVaultButton;
 + (void)showSaveVC:(NSArray<NSURL *> *)item;
++ (NSURL *)downloadStagingDirectory;
 + (void)cleanCache;
 + (BOOL)isEmpty:(NSURL *)url;
 + (NSString *)getDownloadingPersent:(float)per;

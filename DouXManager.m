@@ -9,7 +9,7 @@ static os_log_t douxmanager_log;
 
 + (void)load {
     douxmanager_log = os_log_create("com.kunihir0.doux", "DouXManager");
-    [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"hide_ads": @YES}];
+    [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"hide_ads": @YES, @"doux_earlier_feed_loading": @YES, @"doux_faster_swipes": @YES}];
 }
 
 + (BOOL)hideAds {
@@ -133,57 +133,28 @@ static os_log_t douxmanager_log;
 + (BOOL)showVaultButton {
     return [[NSUserDefaults standardUserDefaults] boolForKey:@"show_vault_button"];
 }
++ (NSURL *)downloadStagingDirectory {
+    NSURL *documents = [[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] firstObject];
+    NSURL *folder = [documents URLByAppendingPathComponent:@"DouXDownloadStaging" isDirectory:YES];
+    if (folder && [[NSFileManager defaultManager] createDirectoryAtURL:folder withIntermediateDirectories:YES attributes:nil error:nil]) return folder;
+    return nil;
+}
 + (void)cleanCache {
-    NSArray <NSURL *> *DocumentFiles = [[NSFileManager defaultManager] contentsOfDirectoryAtURL:[NSURL fileURLWithPath:NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, true).firstObject] includingPropertiesForKeys:@[] options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
-    
-    for (NSURL *file in DocumentFiles) {
-        if ([file.pathExtension.lowercaseString isEqualToString:@"mp4"]) {
-            [[NSFileManager defaultManager] removeItemAtURL:file error:nil];
-        }
-        if ([file.pathExtension.lowercaseString isEqualToString:@"png"]) {
-            [[NSFileManager defaultManager] removeItemAtURL:file error:nil];
-        }
-        if ([file.pathExtension.lowercaseString isEqualToString:@"jpeg"]) {
-            [[NSFileManager defaultManager] removeItemAtURL:file error:nil];
-        }
-        if ([file.pathExtension.lowercaseString isEqualToString:@"mp3"]) {
-            [[NSFileManager defaultManager] removeItemAtURL:file error:nil];
-        }
-        if ([file.pathExtension.lowercaseString isEqualToString:@"m4a"]) {
-            [[NSFileManager defaultManager] removeItemAtURL:file error:nil];
-        }
-    }
-    
-    NSArray <NSURL *> *TempFiles = [[NSFileManager defaultManager] contentsOfDirectoryAtURL:[NSURL fileURLWithPath:NSTemporaryDirectory()] includingPropertiesForKeys:@[] options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
-    
-    for (NSURL *file in TempFiles) {
-        if ([file.pathExtension.lowercaseString isEqualToString:@"mp4"]) {
-            [[NSFileManager defaultManager] removeItemAtURL:file error:nil];
-        }
-        if ([file.pathExtension.lowercaseString isEqualToString:@"mov"]) {
-            [[NSFileManager defaultManager] removeItemAtURL:file error:nil];
-        }
-        if ([file.pathExtension.lowercaseString isEqualToString:@"tmp"]) {
-            [[NSFileManager defaultManager] removeItemAtURL:file error:nil];
-        }
-        if ([file.pathExtension.lowercaseString isEqualToString:@"png"]) {
-            [[NSFileManager defaultManager] removeItemAtURL:file error:nil];
-        }
-        if ([file.pathExtension.lowercaseString isEqualToString:@"jpeg"]) {
-            [[NSFileManager defaultManager] removeItemAtURL:file error:nil];
-        }
-        if ([file.pathExtension.lowercaseString isEqualToString:@"mp3"]) {
-            [[NSFileManager defaultManager] removeItemAtURL:file error:nil];
-        }
-        if ([file.pathExtension.lowercaseString isEqualToString:@"m4a"]) {
-            [[NSFileManager defaultManager] removeItemAtURL:file error:nil];
-        }
-        if ([file hasDirectoryPath]) {
-            if ([DouXManager isEmpty:file]) {
-                [[NSFileManager defaultManager] removeItemAtURL:file error:nil];
+    // Only touch files in the directory owned by DouX. Never clear TikTok's shared tmp/Documents folders.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSURL *folder = [self downloadStagingDirectory];
+        if (!folder) return;
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSArray *keys = @[NSURLIsRegularFileKey, NSURLContentModificationDateKey];
+        NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-86400];
+        for (NSURL *file in [fm contentsOfDirectoryAtURL:folder includingPropertiesForKeys:keys options:NSDirectoryEnumerationSkipsHiddenFiles error:nil]) {
+            NSDictionary *values = [file resourceValuesForKeys:keys error:nil];
+            NSDate *modified = values[NSURLContentModificationDateKey];
+            if ([values[NSURLIsRegularFileKey] boolValue] && modified && [modified compare:cutoff] == NSOrderedAscending) {
+                [fm removeItemAtURL:file error:nil];
             }
         }
-    }
+    });
 }
 + (BOOL)isEmpty:(NSURL *)url {
     NSArray *FolderFiles = [[NSFileManager defaultManager] contentsOfDirectoryAtURL:url includingPropertiesForKeys:@[] options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];

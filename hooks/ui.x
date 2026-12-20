@@ -18,6 +18,8 @@
 
 // Filter fully formed paid-ad models at response and data-source boundaries.
 #import <stdatomic.h>
+#import <QuartzCore/QuartzCore.h>
+#import <math.h>
 @interface AWEAwemeModel (DouXAdCompatibility)
 - (BOOL)isAdsOrPseudoAds;
 - (id)originAdInfo;
@@ -37,6 +39,23 @@ static _Atomic(unsigned long) DouXAdCalls[DouXSourceCount];
 static _Atomic(unsigned long) DouXAdRemovals[DouXSourceCount];
 static _Atomic(unsigned long) DouXDisplayed;
 static _Atomic(unsigned long) DouXDisplayedAds;
+static _Atomic(unsigned long) DouXCachedChecks;
+static _Atomic(unsigned long) DouXPrefetchCalls;
+static _Atomic(unsigned long) DouXPrefetchShortened;
+static _Atomic(unsigned long) DouXPrefetchOriginalMS;
+static _Atomic(unsigned long) DouXSwipeCalls;
+static _Atomic(unsigned long) DouXSwipeShortened;
+static _Atomic(unsigned long) DouXSwipeOriginalMS;
+
+@interface DouXFeedBurstCache : NSObject
+@property(nonatomic, strong) NSArray *original;
+@property(nonatomic, strong) NSArray *filtered;
+@property(nonatomic) CFTimeInterval checkedAt;
+@end
+@implementation DouXFeedBurstCache
+@end
+static const char DouXFeedCacheKey;
+
 
 static BOOL DouXHasPaidAdID(id info) {
     if (![info isKindOfClass:NSClassFromString(@"AWEOriginalAdModel")]) return NO;
@@ -76,6 +95,30 @@ static id DouXFilterFeed(id list, DouXAdSource source) {
     return [items isKindOfClass:[NSMutableArray class]] ? filtered : [filtered copy];
 }
 
+// The observed FYP response getter is called several times per scroll. Reuse
+// only immutable list results during a very short main-thread burst. Mutable
+// lists and background requests are always checked; later calls re-evaluate flags.
+static id DouXFilterAwemeResponse(id response, id list) {
+    if (![DouXManager hideAds]) return list;
+    if (![NSThread isMainThread] || ![list isKindOfClass:[NSArray class]] ||
+        [list isKindOfClass:[NSMutableArray class]]) return DouXFilterFeed(list, DouXAwemeResponse);
+    CFTimeInterval now = CACurrentMediaTime();
+    DouXFeedBurstCache *cache = objc_getAssociatedObject(response, &DouXFeedCacheKey);
+    if (cache && cache.original == list && now >= cache.checkedAt && now - cache.checkedAt < 0.10) {
+        atomic_fetch_add_explicit(&DouXCachedChecks, 1UL, memory_order_relaxed);
+        return cache.filtered;
+    }
+    id result = DouXFilterFeed(list, DouXAwemeResponse);
+    if (!cache) {
+        cache = [DouXFeedBurstCache new];
+        objc_setAssociatedObject(response, &DouXFeedCacheKey, cache, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    cache.original = list;
+    cache.filtered = result;
+    cache.checkedAt = now;
+    return result;
+}
+
 // In-memory counts only; no account, caption, URL or video identifiers.
 NSString *DouXAdDiagnostics(void) {
     NSMutableArray *lines = [NSMutableArray arrayWithObject:@"Ad checks (this session; lists / removals):"];
@@ -89,6 +132,15 @@ NSString *DouXAdDiagnostics(void) {
     [lines addObject:[NSString stringWithFormat:@"Displayed video checks / detected ads: %lu / %lu",
         atomic_load_explicit(&DouXDisplayed, memory_order_relaxed),
         atomic_load_explicit(&DouXDisplayedAds, memory_order_relaxed)]];
+    [lines addObject:[NSString stringWithFormat:@"Repeated checks avoided: %lu", atomic_load_explicit(&DouXCachedChecks, memory_order_relaxed)]];
+    [lines addObject:[NSString stringWithFormat:@"Feed delay calls / shortened: %lu / %lu (last original: %lu ms)",
+        atomic_load_explicit(&DouXPrefetchCalls, memory_order_relaxed),
+        atomic_load_explicit(&DouXPrefetchShortened, memory_order_relaxed),
+        atomic_load_explicit(&DouXPrefetchOriginalMS, memory_order_relaxed)]];
+    [lines addObject:[NSString stringWithFormat:@"Swipe duration calls / shortened: %lu / %lu (last original: %lu ms)",
+        atomic_load_explicit(&DouXSwipeCalls, memory_order_relaxed),
+        atomic_load_explicit(&DouXSwipeShortened, memory_order_relaxed),
+        atomic_load_explicit(&DouXSwipeOriginalMS, memory_order_relaxed)]];
     return [lines componentsJoinedByString:@"\n"];
 }
 
@@ -101,7 +153,7 @@ NSString *DouXAdDiagnostics(void) {
 %end
 
 %hook AWEAwemeResponseModel
-- (id)awemeList { return DouXFilterFeed(%orig, DouXAwemeResponse); }
+- (id)awemeList { return DouXFilterAwemeResponse(self, %orig); }
 %end
 
 %hook AWEFreshAwemeResponseModel
@@ -145,6 +197,41 @@ static BOOL DouXShouldBlockInsertion(id item) {
 }
 - (void)insertAweme:(id)item atIndex:(NSInteger)index shouldCheckAndRemoveFirstDuplicate:(BOOL)check withCheckStartPosition:(NSInteger)position param:(id)param {
     if (!DouXShouldBlockInsertion(item)) %orig;
+}
+%end
+
+// Advance only requests TikTok has *already decided to schedule*.
+// Preserve original zero, negative, or long-delay semantics and request gating.
+%hook TTKFeedPrefetchComponent
+- (void)triggerLoadmoreWithMethod:(id)method after:(double)delay {
+    atomic_fetch_add_explicit(&DouXPrefetchCalls, 1UL, memory_order_relaxed);
+    if (isfinite(delay) && delay >= 0.0 && delay < 60.0) {
+        atomic_store_explicit(&DouXPrefetchOriginalMS, (unsigned long)(delay * 1000.0), memory_order_relaxed);
+    }
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"doux_earlier_feed_loading"] &&
+        isfinite(delay) && delay > 0.25 && delay <= 2.0) {
+        atomic_fetch_add_explicit(&DouXPrefetchShortened, 1UL, memory_order_relaxed);
+        %orig(method, 0.25);
+    } else {
+        %orig;
+    }
+}
+%end
+
+// Keep native swipe velocity, offset thresholds, paging and deceleration logic.
+%hook TTKFeedTableViewService
+- (void)setTableViewAnimationDuration:(double)duration {
+    atomic_fetch_add_explicit(&DouXSwipeCalls, 1UL, memory_order_relaxed);
+    if (isfinite(duration) && duration >= 0.0 && duration < 60.0) {
+        atomic_store_explicit(&DouXSwipeOriginalMS, (unsigned long)(duration * 1000.0), memory_order_relaxed);
+    }
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"doux_faster_swipes"] &&
+        isfinite(duration) && duration > 0.23 && duration <= 0.8) {
+        atomic_fetch_add_explicit(&DouXSwipeShortened, 1UL, memory_order_relaxed);
+        %orig(0.23);
+    } else {
+        %orig;
+    }
 }
 %end
 
@@ -450,6 +537,7 @@ static BOOL DouXShouldBlockInsertion(id item) {
     }
 }
 %new - (void)addDownloadButton {
+    if ([self viewWithTag:998]) return;
     UIButton *downloadButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [downloadButton setTag:998];
     [downloadButton setTranslatesAutoresizingMaskIntoConstraints:false];
@@ -757,6 +845,7 @@ static BOOL DouXShouldBlockInsertion(id item) {
     }
 }
 %new - (void)addFlexButton {
+    if ([self viewWithTag:1000]) return;
     UIButton *flexButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [flexButton setTag:1000];
     [flexButton setTranslatesAutoresizingMaskIntoConstraints:false];
@@ -777,6 +866,7 @@ static BOOL DouXShouldBlockInsertion(id item) {
     [[%c(FLEXManager) performSelector:@selector(sharedManager)] performSelector:@selector(showExplorer)];
 }
 %new - (void)addHideElementButton {
+    if ([self viewWithTag:999]) return;
     UIButton *hideElementButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [hideElementButton setTag:999];
     [hideElementButton setTranslatesAutoresizingMaskIntoConstraints:false];
@@ -816,6 +906,7 @@ static BOOL DouXShouldBlockInsertion(id item) {
 }
 
 %new - (void)addVaultButton {
+    if ([self viewWithTag:1001]) return;
     UIButton *vaultButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [vaultButton setTag:1001];
     [vaultButton setTranslatesAutoresizingMaskIntoConstraints:false];
@@ -887,9 +978,10 @@ static BOOL DouXShouldBlockInsertion(id item) {
 %new - (void)downloadDidFinish:(NSURL *)filePath Filename:(NSString *)fileName {
     objc_setAssociatedObject(self, kFeedbackGeneratorKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     os_log_info(doux_log, "downloadDidFinish called for single file.");
-    NSString *DocPath = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, true).firstObject;
+    NSURL *staging = [DouXManager downloadStagingDirectory];
+    if (!staging) { [self.hud dismiss]; return; }
     NSFileManager *manager = [NSFileManager defaultManager];
-    NSURL *newFilePath = [[NSURL fileURLWithPath:DocPath] URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.%@", NSUUID.UUID.UUIDString, self.fileextension]];
+    NSURL *newFilePath = [staging URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.%@", NSUUID.UUID.UUIDString, self.fileextension]];
     os_log_info(doux_log, "Moving file from %{public}@ to %{public}@", filePath, newFilePath);
     [manager moveItemAtURL:filePath toURL:newFilePath error:nil];
     [self.hud dismiss];
@@ -954,6 +1046,7 @@ static BOOL DouXShouldBlockInsertion(id item) {
     }
 }
 %new - (void)addDownloadButton {
+    if ([self viewWithTag:998]) return;
     UIButton *downloadButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [downloadButton setTag:998];
     [downloadButton setTranslatesAutoresizingMaskIntoConstraints:false];
@@ -1097,6 +1190,7 @@ static BOOL DouXShouldBlockInsertion(id item) {
 }
 
 %new - (void)addVaultButton {
+    if ([self viewWithTag:1001]) return;
     UIButton *vaultButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [vaultButton setTag:1001];
     [vaultButton setTranslatesAutoresizingMaskIntoConstraints:false];
@@ -1123,6 +1217,7 @@ static BOOL DouXShouldBlockInsertion(id item) {
 }
 
 %new - (void)addHideElementButton {
+    if ([self viewWithTag:999]) return;
     UIButton *hideElementButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [hideElementButton setTag:999];
     [hideElementButton setTranslatesAutoresizingMaskIntoConstraints:false];
@@ -1176,9 +1271,10 @@ static BOOL DouXShouldBlockInsertion(id item) {
 %new - (void)downloadDidFinish:(NSURL *)filePath Filename:(NSString *)fileName {
     objc_setAssociatedObject(self, kFeedbackGeneratorKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     os_log_info(doux_log, "downloadDidFinish called for single file.");
-    NSString *DocPath = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, true).firstObject;
+    NSURL *staging = [DouXManager downloadStagingDirectory];
+    if (!staging) { [self.hud dismiss]; return; }
     NSFileManager *manager = [NSFileManager defaultManager];
-    NSURL *newFilePath = [[NSURL fileURLWithPath:DocPath] URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.%@", NSUUID.UUID.UUIDString, self.fileextension]];
+    NSURL *newFilePath = [staging URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.%@", NSUUID.UUID.UUIDString, self.fileextension]];
     os_log_info(doux_log, "Moving file from %{public}@ to %{public}@", filePath, newFilePath);
     [manager moveItemAtURL:filePath toURL:newFilePath error:nil];
     [self.hud dismiss];

@@ -1,4 +1,5 @@
 #import "DouXMultipleDownload.h"
+#import "DouXManager.h"
 
 @implementation DouXMultipleDownload {
     NSMutableArray<NSURL *> *_downloadedFilePaths;
@@ -38,12 +39,12 @@
 }
 - (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)downloadTask
   didFinishDownloadingToURL:(NSURL *)location {    
-    NSString *documentsPath = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
-    NSString *destinationPath = [documentsPath stringByAppendingPathComponent:[NSString stringWithFormat:@"%@-%@", NSUUID.UUID.UUIDString, downloadTask.response.suggestedFilename]];
-    
-    NSError *error;
-    NSURL *destinationURL = [NSURL fileURLWithPath:destinationPath];
-    [[NSFileManager defaultManager] moveItemAtURL:location toURL:destinationURL error:&error];
+    NSURL *staging = [DouXManager downloadStagingDirectory];
+    NSString *filename = downloadTask.response.suggestedFilename.lastPathComponent ?: @"download";
+    NSURL *destinationURL = [staging URLByAppendingPathComponent:[NSString stringWithFormat:@"%@-%@", NSUUID.UUID.UUIDString, filename]];
+    NSError *error = nil;
+    if (destinationURL) [[NSFileManager defaultManager] moveItemAtURL:location toURL:destinationURL error:&error];
+    else error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError userInfo:nil];
     
     if (error == nil) {
         [_downloadedFilePaths addObject:destinationURL];

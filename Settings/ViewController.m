@@ -76,7 +76,7 @@ extern NSString *DouXAdDiagnostics(void);
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case 0: return 15;
+        case 0: return 17;
         case 1: return 4;
         case 2: return 4;
         case 3: return 10;
@@ -108,6 +108,8 @@ extern NSString *DouXAdDiagnostics(void);
             case 12: return [self createSwitchCellWithTitle:@"Disable Live Streaming" Detail:@"Disable live video streaming" Key:@"disable_live"];
             case 13: return [self createSwitchCellWithTitle:@"Skip Recommendations" Detail:@"Skip recommended videos" Key:@"skip_recommnedations"];
             case 14: return [self createSwitchCellWithTitle:@"Upload Region" Detail:@"Show Upload Region Flag Next to Username" Key:@"upload_region"];
+            case 15: return [self createSwitchCellWithTitle:@"Earlier Feed Loading" Detail:@"Reduce short delays before the app requests more videos" Key:@"doux_earlier_feed_loading"];
+            case 16: return [self createSwitchCellWithTitle:@"Faster Swipes" Detail:@"Shorten longer feed transition animations" Key:@"doux_faster_swipes"];
         }
     } else if (indexPath.section == 1) {
         switch (indexPath.row) {
