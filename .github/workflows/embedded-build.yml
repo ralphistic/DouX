@@ -1,0 +1,68 @@
+name: Build DouX Embedded
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      THEOS: ${{ runner.temp }}/theos
+    steps:
+      - name: Checkout DouX and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install build tools
+        run: |
+          brew install ldid xz dpkg
+          xcodebuild -version
+      - name: Install Theos
+        run: |
+          git clone --recursive https://github.com/theos/theos.git "$THEOS"
+      - name: Install iOS 16.5 SDK
+        run: |
+          mkdir -p "$THEOS/sdks"
+          curl -fL --retry 3 https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz -o "$RUNNER_TEMP/sdk.tar.xz"
+          tar -xJf "$RUNNER_TEMP/sdk.tar.xz" -C "$THEOS/sdks"
+          ls "$THEOS/sdks"
+      - name: Embed JGProgressHUD
+        run: |
+          git submodule status --recursive
+          git apply --check scripts/compile_jgprogresshud.patch
+          git apply scripts/compile_jgprogresshud.patch
+          rm -f layout/DEBIAN/preinst
+          cat Makefile
+          cat control
+      - name: Build rootless arm64 package
+        run: |
+          make clean
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless ARCHS=arm64 TARGET=iphone:clang:16.5:15.4
+      - name: Verify compiled package
+        run: |
+          mkdir -p artifacts "$RUNNER_TEMP/extracted"
+          DEB=$(find packages -name '*.deb' -type f | head -n 1)
+          test -n "$DEB"
+          dpkg-deb -I "$DEB"
+          dpkg-deb -x "$DEB" "$RUNNER_TEMP/extracted"
+          DYLIB=$(find "$RUNNER_TEMP/extracted" -name 'DouX.dylib' -type f | head -n 1)
+          test -n "$DYLIB"
+          file "$DYLIB"
+          lipo -archs "$DYLIB"
+          test "$(lipo -archs "$DYLIB")" = "arm64"
+          otool -L "$DYLIB" | tee artifacts/dependencies.txt
+          if grep -qi JGProgressHUD artifacts/dependencies.txt; then
+            echo "ERROR: JGProgressHUD is still linked externally."
+            exit 1
+          fi
+          cp "$DEB" artifacts/DouX-rootless-arm64-embedded.deb
+      - name: Upload compiled DouX
+        uses: actions/upload-artifact@v4
+        with:
+          name: DouX-Embedded
+          path: artifacts/
+          if-no-files-found: error
