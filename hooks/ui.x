@@ -46,6 +46,17 @@ static _Atomic(unsigned long) DouXPrefetchOriginalMS;
 static _Atomic(unsigned long) DouXSwipeCalls;
 static _Atomic(unsigned long) DouXSwipeShortened;
 static _Atomic(unsigned long) DouXSwipeOriginalMS;
+static _Atomic(unsigned long) DouXVisibleFeedEvents;
+static _Atomic(unsigned long) DouXEarlyRequests;
+static _Atomic(unsigned long) DouXEarlyBusy;
+static _Atomic(unsigned long) DouXEarlyNoMore;
+static _Atomic(unsigned long) DouXEarlyOtherGuards;
+static _Atomic(unsigned long) DouXLastRemaining;
+static _Atomic(unsigned long) DouXLastFeedCount;
+static _Atomic(unsigned long) DouXLoadMoreCalls;
+static _Atomic(unsigned long) DouXFeedResponses;
+static _Atomic(unsigned long) DouXFeedResponseErrors;
+
 
 @interface DouXFeedBurstCache : NSObject
 @property(nonatomic, strong) NSArray *original;
@@ -141,6 +152,20 @@ NSString *DouXAdDiagnostics(void) {
         atomic_load_explicit(&DouXSwipeCalls, memory_order_relaxed),
         atomic_load_explicit(&DouXSwipeShortened, memory_order_relaxed),
         atomic_load_explicit(&DouXSwipeOriginalMS, memory_order_relaxed)]];
+    [lines addObject:[NSString stringWithFormat:@"Visible feed events / early requests: %lu / %lu",
+        atomic_load_explicit(&DouXVisibleFeedEvents, memory_order_relaxed),
+        atomic_load_explicit(&DouXEarlyRequests, memory_order_relaxed)]];
+    [lines addObject:[NSString stringWithFormat:@"Early checks blocked: busy %lu, no more %lu, other %lu",
+        atomic_load_explicit(&DouXEarlyBusy, memory_order_relaxed),
+        atomic_load_explicit(&DouXEarlyNoMore, memory_order_relaxed),
+        atomic_load_explicit(&DouXEarlyOtherGuards, memory_order_relaxed)]];
+    [lines addObject:[NSString stringWithFormat:@"Last feed size / remaining: %lu / %lu",
+        atomic_load_explicit(&DouXLastFeedCount, memory_order_relaxed),
+        atomic_load_explicit(&DouXLastRemaining, memory_order_relaxed)]];
+    [lines addObject:[NSString stringWithFormat:@"Load-more calls / feed responses / errors: %lu / %lu / %lu",
+        atomic_load_explicit(&DouXLoadMoreCalls, memory_order_relaxed),
+        atomic_load_explicit(&DouXFeedResponses, memory_order_relaxed),
+        atomic_load_explicit(&DouXFeedResponseErrors, memory_order_relaxed)]];
     return [lines componentsJoinedByString:@"\n"];
 }
 
@@ -189,6 +214,15 @@ static BOOL DouXShouldBlockInsertion(id item) {
 }
 
 %hook TTKFeedDataService
+- (void)_loadMore {
+    atomic_fetch_add_explicit(&DouXLoadMoreCalls, 1UL, memory_order_relaxed);
+    %orig;
+}
+- (void)dataController:(id)controller didReceiveRequestWithType:(NSInteger)type response:(id)response error:(id)error {
+    %orig;
+    atomic_fetch_add_explicit(&DouXFeedResponses, 1UL, memory_order_relaxed);
+    if (error) atomic_fetch_add_explicit(&DouXFeedResponseErrors, 1UL, memory_order_relaxed);
+}
 - (void)externalInsertAweme:(id)item atIndex:(NSUInteger)index param:(id)param {
     if (!DouXShouldBlockInsertion(item)) %orig;
 }
@@ -218,17 +252,124 @@ static BOOL DouXShouldBlockInsertion(id item) {
 }
 %end
 
+// Verified 48.2.0 native feed API. Use it only for the main feed's actual
+// visible table/service, never a separate network request or a timer loop.
+@interface DouXNativeFeedDataAccess : NSObject
+- (NSInteger)getAwemeModelCount;
+- (BOOL)isRequestOnAir;
+- (BOOL)loadMoreHasMore;
+- (id)dataController;
+- (void)_loadMore;
+@end
+@interface DouXNativeFeedTableAccess : NSObject
+- (id)dataService;
+- (BOOL)forbidTriggerLoadMore;
+- (NSInteger)currentIndex;
+@end
+@interface DouXNativeFeedControllerAccess : NSObject
+- (BOOL)isRequestOnAir;
+- (BOOL)disableLoadMore;
+@end
+@interface DouXEarlyLoadState : NSObject
+@property(nonatomic) NSInteger lastCount;
+@property(nonatomic) NSInteger lastRow;
+@property(nonatomic) CFTimeInterval lastAttempt;
+@property(nonatomic) BOOL attempted;
+@end
+@implementation DouXEarlyLoadState
+@end
+static const char DouXEarlyLoadStateKey;
+
+static void DouXConsiderEarlyLoad(id tableService, UITableView *table, NSInteger displayedRow) {
+    if (![[NSUserDefaults standardUserDefaults] boolForKey:@"doux_earlier_feed_loading"] ||
+        ![NSThread isMainThread] || !table.window ||
+        UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    if (![tableService respondsToSelector:@selector(dataService)] ||
+        ![tableService respondsToSelector:@selector(forbidTriggerLoadMore)] ||
+        ![tableService respondsToSelector:@selector(currentIndex)]) {
+        atomic_fetch_add_explicit(&DouXEarlyOtherGuards, 1UL, memory_order_relaxed); return;
+    }
+    DouXNativeFeedTableAccess *service = tableService;
+    id data = [service dataService];
+    if (![data isKindOfClass:NSClassFromString(@"TTKFeedDataService")] ||
+        ![data respondsToSelector:@selector(getAwemeModelCount)] ||
+        ![data respondsToSelector:@selector(isRequestOnAir)] ||
+        ![data respondsToSelector:@selector(loadMoreHasMore)] ||
+        ![data respondsToSelector:@selector(_loadMore)]) {
+        atomic_fetch_add_explicit(&DouXEarlyOtherGuards, 1UL, memory_order_relaxed); return;
+    }
+    DouXNativeFeedDataAccess *feed = data;
+    NSInteger count = [feed getAwemeModelCount];
+    NSInteger row = [service currentIndex];
+    if (row < 0 || row > displayedRow + 1 || displayedRow > row + 2 ||
+        count <= 0 || displayedRow < 0 || displayedRow >= count) {
+        atomic_fetch_add_explicit(&DouXEarlyOtherGuards, 1UL, memory_order_relaxed); return;
+    }
+    NSInteger effectiveRow = MAX(row, displayedRow);
+    if (effectiveRow >= count) return;
+    NSInteger remaining = count - effectiveRow - 1;
+    atomic_store_explicit(&DouXLastRemaining, (unsigned long)remaining, memory_order_relaxed);
+    atomic_store_explicit(&DouXLastFeedCount, (unsigned long)count, memory_order_relaxed);
+    if (remaining > 7) return;
+    if ([service forbidTriggerLoadMore] || ![feed loadMoreHasMore]) {
+        atomic_fetch_add_explicit(&DouXEarlyNoMore, 1UL, memory_order_relaxed); return;
+    }
+    id controller = [feed respondsToSelector:@selector(dataController)] ? [feed dataController] : nil;
+    if ([controller respondsToSelector:@selector(disableLoadMore)] && [(DouXNativeFeedControllerAccess *)controller disableLoadMore]) {
+        atomic_fetch_add_explicit(&DouXEarlyNoMore, 1UL, memory_order_relaxed); return;
+    }
+    if ([feed isRequestOnAir] || ([controller respondsToSelector:@selector(isRequestOnAir)] && [(DouXNativeFeedControllerAccess *)controller isRequestOnAir])) {
+        atomic_fetch_add_explicit(&DouXEarlyBusy, 1UL, memory_order_relaxed); return;
+    }
+    CFTimeInterval now = CACurrentMediaTime();
+    DouXEarlyLoadState *state = objc_getAssociatedObject(feed, &DouXEarlyLoadStateKey);
+    if (!state) {
+        state = [DouXEarlyLoadState new];
+        objc_setAssociatedObject(feed, &DouXEarlyLoadStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    // At least 3 seconds between attempts; for an unchanged batch, wait at
+    // least 8 seconds AND two additional swipes before any second attempt.
+    if (state.attempted && (now - state.lastAttempt < 3.0 ||
+        (state.lastCount == count && (now - state.lastAttempt < 8.0 || effectiveRow < state.lastRow + 2)))) {
+        atomic_fetch_add_explicit(&DouXEarlyOtherGuards, 1UL, memory_order_relaxed); return;
+    }
+    state.attempted = YES;
+    state.lastCount = count;
+    state.lastRow = effectiveRow;
+    state.lastAttempt = now;
+    atomic_fetch_add_explicit(&DouXEarlyRequests, 1UL, memory_order_relaxed);
+    [feed _loadMore];
+}
+
 // Keep native swipe velocity, offset thresholds, paging and deceleration logic.
 %hook TTKFeedTableViewService
+- (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)indexPath {
+    %orig;
+    if (![indexPath isKindOfClass:[NSIndexPath class]] || indexPath.section != 0 ||
+        ![cell isKindOfClass:NSClassFromString(@"AWEFeedViewTemplateCell")]) return;
+    atomic_fetch_add_explicit(&DouXVisibleFeedEvents, 1UL, memory_order_relaxed);
+    if (![[NSUserDefaults standardUserDefaults] boolForKey:@"doux_earlier_feed_loading"]) return;
+    // Defer until native will-display scheduling has finished, then re-check
+    // native request state. Do not retain the table or service beyond teardown.
+    __weak id weakService = self;
+    __weak UITableView *weakTable = tableView;
+    NSInteger row = indexPath.row;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        id service = weakService;
+        UITableView *table = weakTable;
+        if (service && table) DouXConsiderEarlyLoad(service, table, row);
+    });
+}
+
 - (void)setTableViewAnimationDuration:(double)duration {
     atomic_fetch_add_explicit(&DouXSwipeCalls, 1UL, memory_order_relaxed);
     if (isfinite(duration) && duration >= 0.0 && duration < 60.0) {
         atomic_store_explicit(&DouXSwipeOriginalMS, (unsigned long)(duration * 1000.0), memory_order_relaxed);
     }
     if ([[NSUserDefaults standardUserDefaults] boolForKey:@"doux_faster_swipes"] &&
-        isfinite(duration) && duration > 0.23 && duration <= 0.8) {
+        isfinite(duration) && duration > 0.08 && duration <= 0.8) {
         atomic_fetch_add_explicit(&DouXSwipeShortened, 1UL, memory_order_relaxed);
-        %orig(0.23);
+        %orig(MAX(0.07, duration * 0.80));
     } else {
         %orig;
     }
