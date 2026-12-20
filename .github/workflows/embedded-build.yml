@@ -2,6 +2,10 @@ name: Build DouX Embedded
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/embedded-build.yml'
 
 permissions:
   contents: read
@@ -10,9 +14,9 @@ jobs:
   build:
     runs-on: macos-15
     timeout-minutes: 30
-    env:
-      THEOS: ${{ runner.temp }}/theos
     steps:
+      - name: Set Theos path
+        run: echo "THEOS=$RUNNER_TEMP/theos" >> "$GITHUB_ENV"
       - name: Checkout DouX and submodules
         uses: actions/checkout@v4
         with:
